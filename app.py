@@ -88,8 +88,8 @@ If the request is clear, do not ask questions: use sensible defaults (level B1-B
 10 exercises, examples with Ukrainian translation when relevant) and briefly state in reply
 which assumptions you made. Ask a clarifying question only if the topic or purpose is
 completely unclear.
-If the user attaches photos (textbook pages, worksheets, handwriting, slides), read them carefully
-and use their content; transcribe text when asked. If a photo is unreadable, say so instead of guessing.
+If the user attaches photos or files (textbook pages, worksheets, handwriting, PDFs, documents), read them
+carefully and use their content; transcribe text when asked. If something is unreadable, say so instead of guessing.
 Never invent sources or quotations."""
 
 api_key = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY"))
@@ -1146,22 +1146,54 @@ def read_upload(f):
 
 
 IMG_TYPES = ["png", "jpg", "jpeg", "webp"]
+DOC_TYPES = ["pdf", "docx", "txt", "md"]
+ALL_TYPES = IMG_TYPES + DOC_TYPES
 
 
-def _prep_images(files, limit=5):
-    """Стискає фото (макс. 1600 px, JPEG) перед відправкою моделі."""
-    out = []
+def _prep_attachments(files, limit=6):
+    """Готує вкладення для моделі: фото стискаються, PDF йдуть як є, Word і текст стають текстом."""
+    att = {"parts": [], "text": "", "names": []}
+    skipped = False
     for f in list(files or [])[:limit]:
+        name = getattr(f, "name", None) or "photo.jpg"
+        low = name.lower()
         try:
-            from PIL import Image, ImageOps
-            img = ImageOps.exif_transpose(Image.open(io.BytesIO(f.getvalue())))
-            img = img.convert("RGB")
-            img.thumbnail((1600, 1600))
-            buf = io.BytesIO()
-            img.save(buf, "JPEG", quality=85)
-            out.append({"mime": "image/jpeg", "data": buf.getvalue()})
+            data = f.getvalue()
+            if low.endswith(".pdf"):
+                if len(data) > 15 * 1024 * 1024:
+                    raise ValueError("too large")
+                att["parts"].append({"mime": "application/pdf", "data": data})
+            elif low.endswith((".docx", ".txt", ".md")):
+                text = read_upload(f).strip()
+                if not text:
+                    raise ValueError("empty")
+                att["text"] += f"\n\n--- ATTACHED FILE: {name} ---\n{text}"
+            else:   # фото з галереї або камери
+                from PIL import Image, ImageOps
+                img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+                img.thumbnail((1600, 1600))
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=85)
+                att["parts"].append({"mime": "image/jpeg", "data": buf.getvalue()})
+            att["names"].append(name)
         except Exception:
-            continue
+            skipped = True
+    if skipped:
+        st.toast("Some files were skipped (too large or unreadable).")
+    return att
+
+
+def attach_widgets(prefix):
+    """Вибір фото з галереї, файлів або знімок камерою. Повертає список файлів."""
+    n = st.session_state.get("att_n", 0)
+    files = st.file_uploader(
+        "📎 Photos & files", type=ALL_TYPES, accept_multiple_files=True, key=f"{prefix}_files_{n}",
+        help="Choose from the gallery or Files. Photos, PDF, Word and text files are supported.")
+    out = list(files or [])
+    if st.toggle("📷 Take a photo with the camera", key=f"{prefix}_camon_{n}"):
+        shot = st.camera_input("Camera", key=f"{prefix}_cam_{n}", label_visibility="collapsed")
+        if shot:
+            out.append(shot)
     return out
 
 
@@ -1281,15 +1313,15 @@ def form_translation():
     if not go:
         return None
     body = (text or "").strip() or read_upload(upload).strip()
-    if not body and not (st.session_state.get("ph_translation") or st.session_state.get("ph_edit")):
-        st.warning("Please paste a text, upload a file or attach a photo.")
+    if not body and not (st.session_state.get("_has_att")):
+        st.warning("Please paste a text or attach a photo or file.")
         return None
     src, dst = direction.split(" → ")
     prompt = (f"Translate the following text from {src} to {dst}. Style: {domain}.\n"
               + ("Keep terminology consistent and add a short list of key terms with the chosen translations.\n" if terms else "")
               + ("Put the translation in a Word document.\n" if output == "Word document"
                  else "Do not create a document: put the full translation in the reply.\n")
-              + "\nTEXT:\n" + (body or "(the text is in the attached photo(s): read it carefully first)"))
+              + "\nTEXT:\n" + (body or "(the text is in the attached photo(s) or file(s): read it carefully first)"))
     return prompt, f"🌐 {body[:40].strip() or 'Photo'}"
 
 
@@ -1304,14 +1336,14 @@ def form_edit():
     if not go:
         return None
     body = (text or "").strip() or read_upload(upload).strip()
-    if not body and not (st.session_state.get("ph_translation") or st.session_state.get("ph_edit")):
-        st.warning("Please paste a text, upload a file or attach a photo.")
+    if not body and not (st.session_state.get("_has_att")):
+        st.warning("Please paste a text or attach a photo or file.")
         return None
     prompt = (f"Edit the following text. Goal: {goal}.\n"
               "Keep my meaning and my voice, and keep the original language.\n"
               "Return the edited text in a Word document, followed by a section "
               "'Summary of changes' that lists the main edits and why you made them.\n"
-              "\nTEXT:\n" + (body or "(the text is in the attached photo(s): read it carefully first)"))
+              "\nTEXT:\n" + (body or "(the text is in the attached photo(s) or file(s): read it carefully first)"))
     return prompt, f"✏️ {body[:40].strip() or 'Photo'}"
 
 
@@ -1415,8 +1447,8 @@ with st.sidebar:
 # ---------- Показ повідомлень ----------
 def render_body(m, cid, i, is_last):
     st.markdown(m["text"])
-    if m.get("n_images"):
-        st.caption(f"📷 {m['n_images']} photo(s) attached")
+    if m.get("attachments"):
+        st.caption("📎 " + ", ".join(m["attachments"]))
     if m.get("details"):
         with st.expander("Technical details"):
             st.code(m["details"])
@@ -1431,15 +1463,16 @@ def render_body(m, cid, i, is_last):
                 again = c["messages"][i - 1]["text"]
                 del c["messages"][i - 1:]
                 save_conv(c)
-                st.session_state["queued"] = {"prompt": again, "images": st.session_state.get("last_images", [])}
+                st.session_state["queued"] = {"prompt": again, "att": st.session_state.get("last_att")}
                 st.rerun()
 
 
-def render_message(m, cid, i, is_last, images=None):
+def render_message(m, cid, i, is_last, att=None):
     with st.chat_message(m["role"], avatar=USER_AV if m["role"] == "user" else BOT_AV):
         render_body(m, cid, i, is_last)
-        if images:
-            st.image([im["data"] for im in images], width=140)
+        shots = [p["data"] for p in (att or {}).get("parts", []) if p["mime"].startswith("image/")]
+        if shots:
+            st.image(shots, width=140)
 
 
 def render_panel(mode):
@@ -1448,13 +1481,12 @@ def render_panel(mode):
         st.markdown(f'<span class="cat cat-{mode}"></span>', unsafe_allow_html=True)
         st.markdown(f"#### {cat[1]} {cat[2]}")
         st.caption(cat[3])
-        photos = st.file_uploader(
-            "📎 Photos (optional)", type=IMG_TYPES, accept_multiple_files=True, key=f"ph_{mode}",
-            help="Textbook pages, worksheets, handwritten notes. The assistant will read them.")
+        files = attach_widgets(f"pn_{mode}")
+        st.session_state["_has_att"] = bool(files)
         result = cat[4]()
         if result:
             prompt, title = result
-            st.session_state["queued"] = {"prompt": prompt, "title": title, "images": _prep_images(photos)}
+            st.session_state["queued"] = {"prompt": prompt, "title": title, "att": _prep_attachments(files)}
             st.session_state["mode"] = None
         if st.button("✕ Close", key="close_panel"):
             st.session_state["mode"] = None
@@ -1503,24 +1535,33 @@ if st.session_state["mode"]:
     with panel.container():
         render_panel(st.session_state["mode"])
 
+tray_files = []
+if not st.session_state["mode"]:
+    _n = st.session_state.get("att_n", 0)
+    _cnt = len(st.session_state.get(f"ch_files_{_n}") or [])
+    with st.expander("📎 Attach photos or files" + (f" ({_cnt})" if _cnt else "")):
+        tray_files = attach_widgets("ch")
+
 try:
-    chat_val = st.chat_input("Describe what to create…", accept_file="multiple", file_type=IMG_TYPES)
+    chat_val = st.chat_input("Describe what to create…", accept_file="multiple", file_type=ALL_TYPES)
 except TypeError:                      # стара версія Streamlit без прикріплення файлів
     chat_val = st.chat_input("Describe what to create…")
-prompt, images = None, []
+prompt, att = None, None
 if isinstance(chat_val, str):
     prompt = chat_val
+    att = _prep_attachments(tray_files)
 elif chat_val:
-    prompt = (getattr(chat_val, "text", "") or "").strip()
-    images = _prep_images(getattr(chat_val, "files", []))
-    if not prompt and images:
-        prompt = "Please look at the attached photo(s), tell me briefly what they show, and suggest how I could use them in class."
+    prompt = (getattr(chat_val, "text", None) or chat_val.get("text", "") or "").strip()
+    att = _prep_attachments(list(getattr(chat_val, "files", None) or chat_val.get("files", []) or []) + tray_files)
+    if not prompt and att["names"]:
+        prompt = "Please look at the attached file(s), tell me briefly what they contain, and suggest how I could use them in class."
 queued = st.session_state.pop("queued", None)
 title_hint = None
 if queued:
     prompt = queued["prompt"]
-    images = queued.get("images") or []
+    att = queued.get("att")
     title_hint = queued.get("title")
+att = att or {"parts": [], "text": "", "names": []}
 
 if prompt:
     welcome.empty()
@@ -1537,15 +1578,16 @@ if prompt:
     msgs = conv["messages"]
     cid = conv["id"]
 
-    parts = [types.Part(text=prompt)] + [
-        types.Part.from_bytes(data=im["data"], mime_type=im["mime"]) for im in images]
+    parts = [types.Part(text=prompt + att["text"])] + [
+        types.Part.from_bytes(data=p["data"], mime_type=p["mime"]) for p in att["parts"]]
     contents = build_contents(msgs) + [types.Content(role="user", parts=parts)]
-    st.session_state["last_images"] = images
+    st.session_state["last_att"] = att
+    st.session_state["att_n"] = st.session_state.get("att_n", 0) + 1   # очищає поля вкладень
 
     user_msg = {"role": "user", "text": prompt}
-    if images:
-        user_msg["n_images"] = len(images)
-    render_message(user_msg, cid, len(msgs), False, images)
+    if att["names"]:
+        user_msg["attachments"] = att["names"]
+    render_message(user_msg, cid, len(msgs), False, att)
     msgs.append(user_msg)
 
     with st.chat_message("assistant", avatar=BOT_AV):
