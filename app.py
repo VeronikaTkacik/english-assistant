@@ -87,7 +87,10 @@ Presentation rules:
 If the request is clear, do not ask questions: use sensible defaults (level B1-B2,
 10 exercises, examples with Ukrainian translation when relevant) and briefly state in reply
 which assumptions you made. Ask a clarifying question only if the topic or purpose is
-completely unclear. Never invent sources or quotations."""
+completely unclear.
+If the user attaches photos (textbook pages, worksheets, handwriting, slides), read them carefully
+and use their content; transcribe text when asked. If a photo is unreadable, say so instead of guessing.
+Never invent sources or quotations."""
 
 api_key = st.secrets.get("GEMINI_API_KEY", os.getenv("GEMINI_API_KEY"))
 client = genai.Client(
@@ -1142,6 +1145,26 @@ def read_upload(f):
         return ""
 
 
+IMG_TYPES = ["png", "jpg", "jpeg", "webp"]
+
+
+def _prep_images(files, limit=5):
+    """Стискає фото (макс. 1600 px, JPEG) перед відправкою моделі."""
+    out = []
+    for f in list(files or [])[:limit]:
+        try:
+            from PIL import Image, ImageOps
+            img = ImageOps.exif_transpose(Image.open(io.BytesIO(f.getvalue())))
+            img = img.convert("RGB")
+            img.thumbnail((1600, 1600))
+            buf = io.BytesIO()
+            img.save(buf, "JPEG", quality=85)
+            out.append({"mime": "image/jpeg", "data": buf.getvalue()})
+        except Exception:
+            continue
+    return out
+
+
 def form_exercises():
     with st.form("form_exercises"):
         topic = st.text_input("Topic", placeholder="e.g. Present Perfect vs Past Simple")
@@ -1258,16 +1281,16 @@ def form_translation():
     if not go:
         return None
     body = (text or "").strip() or read_upload(upload).strip()
-    if not body:
-        st.warning("Please paste a text or upload a file.")
+    if not body and not (st.session_state.get("ph_translation") or st.session_state.get("ph_edit")):
+        st.warning("Please paste a text, upload a file or attach a photo.")
         return None
     src, dst = direction.split(" → ")
     prompt = (f"Translate the following text from {src} to {dst}. Style: {domain}.\n"
               + ("Keep terminology consistent and add a short list of key terms with the chosen translations.\n" if terms else "")
               + ("Put the translation in a Word document.\n" if output == "Word document"
                  else "Do not create a document: put the full translation in the reply.\n")
-              + "\nTEXT:\n" + body)
-    return prompt, f"🌐 {body[:40].strip()}"
+              + "\nTEXT:\n" + (body or "(the text is in the attached photo(s): read it carefully first)"))
+    return prompt, f"🌐 {body[:40].strip() or 'Photo'}"
 
 
 def form_edit():
@@ -1281,15 +1304,15 @@ def form_edit():
     if not go:
         return None
     body = (text or "").strip() or read_upload(upload).strip()
-    if not body:
-        st.warning("Please paste a text or upload a file.")
+    if not body and not (st.session_state.get("ph_translation") or st.session_state.get("ph_edit")):
+        st.warning("Please paste a text, upload a file or attach a photo.")
         return None
     prompt = (f"Edit the following text. Goal: {goal}.\n"
               "Keep my meaning and my voice, and keep the original language.\n"
               "Return the edited text in a Word document, followed by a section "
               "'Summary of changes' that lists the main edits and why you made them.\n"
-              "\nTEXT:\n" + body)
-    return prompt, f"✏️ {body[:40].strip()}"
+              "\nTEXT:\n" + (body or "(the text is in the attached photo(s): read it carefully first)"))
+    return prompt, f"✏️ {body[:40].strip() or 'Photo'}"
 
 
 # (ключ, емодзі, назва, опис, функція форми)
@@ -1327,10 +1350,20 @@ LOGIN_HTML = """
 """
 
 pwd = st.secrets.get("APP_PASSWORD")
+IDLE_LIMIT = 10 * 60   # секунд бездіяльності до повторного запиту пароля
+if pwd and st.session_state.get("auth"):
+    _now = time.time()
+    if _now - st.session_state.get("last_active", _now) > IDLE_LIMIT:
+        st.session_state["auth"] = False
+        st.session_state["timed_out"] = True
+    else:
+        st.session_state["last_active"] = _now
 if pwd and not st.session_state.get("auth"):
     _l, _mid, _r = st.columns([1, 1.5, 1])
     with _mid:
         st.markdown(LOGIN_HTML, unsafe_allow_html=True)
+        if st.session_state.get("timed_out"):
+            st.info("You were signed out after 10 minutes of inactivity. Please log in again.")
         with st.form("login"):
             entered = st.text_input("Password", type="password", placeholder="Enter password",
                                     label_visibility="collapsed")
@@ -1338,10 +1371,26 @@ if pwd and not st.session_state.get("auth"):
     if ok:
         if entered == pwd:
             st.session_state["auth"] = True
+            st.session_state["timed_out"] = False
+            st.session_state["last_active"] = time.time()
             st.rerun()
         else:
             st.error("Incorrect password")
     st.stop()
+
+IDLE_JS = """<script>
+const LIMIT = %d * 1000, w = window.parent, d = w.document;
+if (w.__idleStop) w.__idleStop();
+let t; const evs = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+const reset = () => { clearTimeout(t); t = setTimeout(() => w.location.reload(), LIMIT); };
+evs.forEach(e => d.addEventListener(e, reset, true)); reset();
+w.__idleStop = () => { clearTimeout(t); evs.forEach(e => d.removeEventListener(e, reset, true)); };
+</script>""" % IDLE_LIMIT
+if pwd:   # сторінка сама повертається на вхід, якщо 10 хв нічого не робити
+    try:
+        components.html(IDLE_JS, height=0)
+    except Exception:
+        pass
 
 if "convs" not in st.session_state:
     st.session_state["convs"] = load_convs()
@@ -1366,6 +1415,8 @@ with st.sidebar:
 # ---------- Показ повідомлень ----------
 def render_body(m, cid, i, is_last):
     st.markdown(m["text"])
+    if m.get("n_images"):
+        st.caption(f"📷 {m['n_images']} photo(s) attached")
     if m.get("details"):
         with st.expander("Technical details"):
             st.code(m["details"])
@@ -1380,13 +1431,15 @@ def render_body(m, cid, i, is_last):
                 again = c["messages"][i - 1]["text"]
                 del c["messages"][i - 1:]
                 save_conv(c)
-                st.session_state["queued"] = {"prompt": again}
+                st.session_state["queued"] = {"prompt": again, "images": st.session_state.get("last_images", [])}
                 st.rerun()
 
 
-def render_message(m, cid, i, is_last):
+def render_message(m, cid, i, is_last, images=None):
     with st.chat_message(m["role"], avatar=USER_AV if m["role"] == "user" else BOT_AV):
         render_body(m, cid, i, is_last)
+        if images:
+            st.image([im["data"] for im in images], width=140)
 
 
 def render_panel(mode):
@@ -1395,10 +1448,13 @@ def render_panel(mode):
         st.markdown(f'<span class="cat cat-{mode}"></span>', unsafe_allow_html=True)
         st.markdown(f"#### {cat[1]} {cat[2]}")
         st.caption(cat[3])
+        photos = st.file_uploader(
+            "📎 Photos (optional)", type=IMG_TYPES, accept_multiple_files=True, key=f"ph_{mode}",
+            help="Textbook pages, worksheets, handwritten notes. The assistant will read them.")
         result = cat[4]()
         if result:
             prompt, title = result
-            st.session_state["queued"] = {"prompt": prompt, "title": title}
+            st.session_state["queued"] = {"prompt": prompt, "title": title, "images": _prep_images(photos)}
             st.session_state["mode"] = None
         if st.button("✕ Close", key="close_panel"):
             st.session_state["mode"] = None
@@ -1447,11 +1503,23 @@ if st.session_state["mode"]:
     with panel.container():
         render_panel(st.session_state["mode"])
 
-prompt = st.chat_input("Describe what to create…")
+try:
+    chat_val = st.chat_input("Describe what to create…", accept_file="multiple", file_type=IMG_TYPES)
+except TypeError:                      # стара версія Streamlit без прикріплення файлів
+    chat_val = st.chat_input("Describe what to create…")
+prompt, images = None, []
+if isinstance(chat_val, str):
+    prompt = chat_val
+elif chat_val:
+    prompt = (getattr(chat_val, "text", "") or "").strip()
+    images = _prep_images(getattr(chat_val, "files", []))
+    if not prompt and images:
+        prompt = "Please look at the attached photo(s), tell me briefly what they show, and suggest how I could use them in class."
 queued = st.session_state.pop("queued", None)
 title_hint = None
 if queued:
     prompt = queued["prompt"]
+    images = queued.get("images") or []
     title_hint = queued.get("title")
 
 if prompt:
@@ -1469,11 +1537,15 @@ if prompt:
     msgs = conv["messages"]
     cid = conv["id"]
 
-    contents = build_contents(msgs) + [
-        types.Content(role="user", parts=[types.Part(text=prompt)])]
+    parts = [types.Part(text=prompt)] + [
+        types.Part.from_bytes(data=im["data"], mime_type=im["mime"]) for im in images]
+    contents = build_contents(msgs) + [types.Content(role="user", parts=parts)]
+    st.session_state["last_images"] = images
 
     user_msg = {"role": "user", "text": prompt}
-    render_message(user_msg, cid, len(msgs), False)
+    if images:
+        user_msg["n_images"] = len(images)
+    render_message(user_msg, cid, len(msgs), False, images)
     msgs.append(user_msg)
 
     with st.chat_message("assistant", avatar=BOT_AV):
