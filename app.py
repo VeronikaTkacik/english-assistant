@@ -2,6 +2,7 @@ import base64, hashlib, json, uuid, zlib
 from datetime import datetime, timedelta, timezone
 import html as _html
 import io, os, re, time
+import secrets as _pysecrets
 import streamlit as st
 import streamlit.components.v1 as components
 from typing import List, Optional
@@ -1382,14 +1383,45 @@ LOGIN_HTML = """
 """
 
 pwd = st.secrets.get("APP_PASSWORD")
-IDLE_LIMIT = 10 * 60   # секунд бездіяльності до повторного запиту пароля
-if pwd and st.session_state.get("auth"):
-    _now = time.time()
-    if _now - st.session_state.get("last_active", _now) > IDLE_LIMIT:
-        st.session_state["auth"] = False
+IDLE_LIMIT = 10 * 60      # секунд без дій, після яких знову потрібен пароль
+SESSION_MAX = 24 * 3600   # вхід у будь-якому разі діє не довше доби
+
+
+@st.cache_resource
+def _sessions():
+    return {}             # токен входу -> час створення (зберігається на сервері)
+
+
+def _cookie_session():
+    """Повертає (токен, прострочено). Після перезавантаження сторінки вхід
+    зберігається, якщо остання дія в браузері була менше ніж 10 хвилин тому."""
+    try:
+        ck = st.context.cookies
+        tok, seen = ck.get("ets_t"), ck.get("ets_seen")
+    except Exception:
+        return None, False
+    store = _sessions()
+    issued = store.get(tok) if tok else None
+    if issued is None:
+        return None, False
+    now = time.time()
+    try:
+        idle = now - float(seen) / 1000.0
+    except Exception:
+        idle = IDLE_LIMIT + 1
+    if now - issued > SESSION_MAX or idle >= IDLE_LIMIT:
+        store.pop(tok, None)
+        return None, True
+    return tok, False
+
+
+if pwd and not st.session_state.get("auth"):
+    _tok, _stale = _cookie_session()
+    if _tok:
+        st.session_state["auth"] = True
+        st.session_state["tok"] = _tok
+    elif _stale:
         st.session_state["timed_out"] = True
-    else:
-        st.session_state["last_active"] = _now
 if pwd and not st.session_state.get("auth"):
     _l, _mid, _r = st.columns([1, 1.5, 1])
     with _mid:
@@ -1402,25 +1434,47 @@ if pwd and not st.session_state.get("auth"):
             ok = st.form_submit_button("Log in")
     if ok:
         if entered == pwd:
+            _tok = _pysecrets.token_urlsafe(24)
+            _sessions()[_tok] = time.time()
             st.session_state["auth"] = True
+            st.session_state["tok"] = _tok
             st.session_state["timed_out"] = False
-            st.session_state["last_active"] = time.time()
             st.rerun()
         else:
             st.error("Incorrect password")
     st.stop()
 
+# Браузер запам'ятовує вхід (cookie) і стежить за бездіяльністю: після 10 хв без дій
+# сторінка перезавантажується й просить пароль. Звичайне оновлення сторінки пароль не скидає.
 IDLE_JS = """<script>
-const LIMIT = %d * 1000, w = window.parent, d = w.document;
+const LIMIT = __LIMIT__ * 1000, TOKEN = '__TOKEN__', w = window.parent, d = w.document;
+const sec = w.location.protocol === 'https:' ? '; Secure' : '';
+const setC = (k, v) => { d.cookie = k + '=' + v + '; path=/; max-age=86400; SameSite=Lax' + sec; };
 if (w.__idleStop) w.__idleStop();
-let t; const evs = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
-const reset = () => { clearTimeout(t); t = setTimeout(() => w.location.reload(), LIMIT); };
-evs.forEach(e => d.addEventListener(e, reset, true)); reset();
-w.__idleStop = () => { clearTimeout(t); evs.forEach(e => d.removeEventListener(e, reset, true)); };
-</script>""" % IDLE_LIMIT
-if pwd:   # сторінка сама повертається на вхід, якщо 10 хв нічого не робити
+setC('ets_t', TOKEN);
+let last = Date.now(), lastWrite = 0, timer;
+const mark = () => { const n = Date.now(); if (n - lastWrite > 5000) { setC('ets_seen', n); lastWrite = n; } };
+const expire = () => w.location.reload();
+const onEvt = () => {
+  const n = Date.now();
+  if (n - last > LIMIT) { expire(); return; }
+  last = n; mark(); clearTimeout(timer); timer = setTimeout(expire, LIMIT);
+};
+const onVis = () => { if (d.visibilityState === 'visible' && Date.now() - last > LIMIT) expire(); };
+const evs = ['mousemove', 'keydown', 'click', 'scroll', 'touchstart'];
+evs.forEach(e => d.addEventListener(e, onEvt, true));
+d.addEventListener('visibilitychange', onVis);
+mark(); timer = setTimeout(expire, LIMIT);
+w.__idleStop = () => {
+  clearTimeout(timer);
+  evs.forEach(e => d.removeEventListener(e, onEvt, true));
+  d.removeEventListener('visibilitychange', onVis);
+};
+</script>"""
+if pwd:
     try:
-        components.html(IDLE_JS, height=0)
+        components.html(IDLE_JS.replace("__LIMIT__", str(IDLE_LIMIT))
+                        .replace("__TOKEN__", st.session_state.get("tok", "")), height=0)
     except Exception:
         pass
 
